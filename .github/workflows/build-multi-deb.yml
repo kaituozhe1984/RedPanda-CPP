@@ -1,0 +1,96 @@
+name: Build Multi-Distro Deb Packages
+
+on:
+  push:
+    branches:
+      - master
+      - main
+    paths-ignore:
+      - '**.md'
+  workflow_dispatch: # 支持随时手动触发
+
+permissions:
+  contents: write
+
+jobs:
+  build-deb:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false # 单个发行版构建失败不影响其他发行版继续完成
+      matrix:
+        include:
+          - distro: ubuntu20.04-noilinux
+            image: ubuntu:20.04
+          - distro: ubuntu22.04
+            image: ubuntu:22.04
+          - distro: ubuntu24.04
+            image: ubuntu:24.04
+          - distro: debian12
+            image: debian:12
+
+    container:
+      image: ${{ matrix.image }}
+
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Build Dependencies
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential git ca-certificates \
+            debhelper devscripts fakeroot \
+            qtbase5-dev qttools5-dev-tools libqt5svg5-dev
+
+      - name: Build Deb Package
+        run: |
+          # 兼容不同版本源码中的 debian 打包脚本路径
+          if [ -f "packages/debian/builddeb.sh" ]; then
+            chmod +x packages/debian/builddeb.sh
+            ./packages/debian/builddeb.sh
+          else
+            # 若上游调整了脚本路径，回退至标准 dpkg-buildpackage 流程
+            cp -r packages/debian ./debian
+            dpkg-buildpackage -us -uc -b
+            mv ../*.deb .
+          fi
+          
+          # 为产物重命名以区分发行版
+          for f in *.deb; do
+            mv "$f" "${f%.deb}-${{ matrix.distro }}.deb"
+          done
+
+      - name: Upload Deb Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RedPandaIDE-${{ matrix.distro }}
+          path: "*.deb"
+          retention-days: 30
+
+  publish-release:
+    needs: build-deb
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download All Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create or Update Rolling Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest-linux-builds
+          name: Latest Linux Deb Builds (Auto-Synced)
+          body: |
+            自动同步 `royqh1979/RedPanda-CPP` 上游最新代码构建的 Linux `.deb` 安装包：
+            - `ubuntu20.04-noilinux`：适用于 **NOI Linux 2.0** 及 Ubuntu 20.04
+            - `ubuntu22.04`：适用于 Ubuntu 22.04 LTS
+            - `ubuntu24.04`：适用于 Ubuntu 24.04 LTS
+            - `debian12`：适用于 Debian 12 (Bookworm)
+          files: artifacts/*.deb
+          prerelease: true

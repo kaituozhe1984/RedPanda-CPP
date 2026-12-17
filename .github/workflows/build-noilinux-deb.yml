@@ -1,0 +1,104 @@
+name: Build Deb for NOI Linux 2.0
+
+on:
+  workflow_dispatch:
+    inputs:
+      git_ref:
+        description: '指定要编译的分支或版本标签（留空则编译默认最新分支）'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  checkout-source:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.inputs.git_ref || github.ref }}
+          fetch-depth: 0
+
+      - name: Pack Source Tarball
+        run: tar -czf /tmp/source.tar.gz --exclude=.git .
+
+      - name: Upload Source
+        uses: actions/upload-artifact@v5
+        with:
+          name: redpanda-source
+          path: /tmp/source.tar.gz
+          retention-days: 1
+
+  build-noilinux-deb:
+    needs: checkout-source
+    runs-on: ubuntu-24.04
+    container:
+      image: ubuntu:20.04
+
+    steps:
+      - name: Install Build Dependencies
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential git ca-certificates tar gzip \
+            debhelper devscripts fakeroot \
+            qtbase5-dev qttools5-dev-tools libqt5svg5-dev
+
+      - name: Download & Extract Source
+        uses: actions/download-artifact@v5
+        with:
+          name: redpanda-source
+          path: /tmp
+
+      - name: Patch Source for Qt 5.12 Compatibility
+        run: |
+          mkdir -p /workspace && cd /workspace
+          tar -xzf /tmp/source.tar.gz
+          
+          # 自动修复 Qt 5.14+ 语法在 Ubuntu 20.04 (Qt 5.12.8) 下的不兼容问题
+          find . -type f \( -name "*.cpp" -o -name "*.h" \) -exec sed -i \
+            -e 's/Qt::SkipEmptyParts/QString::SkipEmptyParts/g' \
+            -e 's/Qt::KeepEmptyParts/QString::KeepEmptyParts/g' \
+            -e 's/->position()/->posF()/g' \
+            {} +
+
+      - name: Build Deb Package
+        run: |
+          cd /workspace
+          set -o pipefail
+          
+          # 将完整编译输出同时写入 build.log，方便排查
+          if [ -f "packages/debian/builddeb.sh" ]; then
+            chmod +x packages/debian/builddeb.sh
+            ./packages/debian/builddeb.sh 2>&1 | tee /tmp/build.log
+          elif [ -f "packages/debian/rules" ]; then
+            cp -r packages/debian ./debian
+            dpkg-buildpackage -us -uc -b 2>&1 | tee /tmp/build.log
+            mv ../*.deb .
+          else
+            find packages -maxdepth 3 | tee /tmp/build.log
+            exit 1
+          fi
+
+          mkdir -p /tmp/output
+          for f in *.deb; do
+            cp "$f" "/tmp/output/${f%.deb}-noilinux2.0-amd64.deb"
+          done
+
+      - name: Upload Build Log on Failure
+        if: failure()
+        uses: actions/upload-artifact@v5
+        with:
+          name: build-error-log
+          path: /tmp/build.log
+          retention-days: 7
+
+      - name: Upload NOI Linux Deb Artifact
+        uses: actions/upload-artifact@v5
+        with:
+          name: RedPandaIDE-noilinux2.0-amd64
+          path: /tmp/output/*.deb
+          retention-days: 90
